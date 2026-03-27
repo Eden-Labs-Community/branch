@@ -2,11 +2,20 @@
   "name": "@eden_labs/branch",
   "version": "0.1.0",
   "type": "module",
+  "exports": "./server.js",
+  "files": [
+    "server.js"
+  ],
   "scripts": {
     "test": "node --test test/*.test.js",
     "start": "node server.js"
   },
   "dependencies": {
     "ws": "^8.18.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Eden-Labs-Community/branch.git"
+  },
+  "license": "MIT"
 }
