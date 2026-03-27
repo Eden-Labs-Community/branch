@@ -8,21 +8,27 @@ export const fileStorage = {
   async load() {
     try {
       const raw = await readFile(DATA_PATH, 'utf8')
-      return new Set(JSON.parse(raw))
+      const parsed = JSON.parse(raw)
+      // Migration: old format was string[], new format is { peers: { peerId: { publicKey } } }
+      if (Array.isArray(parsed)) {
+        const map = new Map()
+        for (const id of parsed) map.set(id, { publicKey: null })
+        return map
+      }
+      return new Map(Object.entries(parsed.peers || {}))
     } catch {
-      return new Set()
+      return new Map()
     }
   },
   async save(peers) {
     await mkdir(dirname(DATA_PATH), { recursive: true })
-    await writeFile(DATA_PATH, JSON.stringify([...peers]))
+    await writeFile(DATA_PATH, JSON.stringify({ peers: Object.fromEntries(peers) }))
   }
 }
 
-export async function createSignalingServer({ storage = fileStorage, wss } = {}) {
+export async function createSignalingServer({ storage = fileStorage, wss, cleanupTTL, cleanupInterval, maxPeers = 50 } = {}) {
   const known = await storage.load()
   const online = new Map()
-  const relayMap = new Map()
 
   function send(ws, msg) {
     if (ws.readyState === ws.OPEN) {
@@ -42,16 +48,35 @@ export async function createSignalingServer({ storage = fileStorage, wss } = {})
     let peerIdForJoin = null
 
     ws.on('message', (raw) => {
-      const msg = JSON.parse(raw)
+      let msg
+      try {
+        msg = JSON.parse(raw)
+      } catch {
+        return
+      }
+
+      if (!msg.type) return
+
+      const VALID_TYPES = ['join', 'register', 'request_connect', 'send']
+      if (!VALID_TYPES.includes(msg.type)) return
+
+      if (msg.type === 'join' && (!msg.peerId || !msg.publicKey)) return
+      if (msg.type === 'register' && (!msg.peerId || !msg.endpoint)) return
+      if (msg.type === 'request_connect' && (!msg.myId || !msg.targetId)) return
+      if (msg.type === 'send' && (!msg.targetPeerId || !msg.payload)) return
 
       if (msg.type === 'join') {
         peerIdForJoin = msg.peerId
-        known.add(msg.peerId)
+        known.set(msg.peerId, { publicKey: msg.publicKey, lastSeen: Date.now() })
         storage.save(known)
         online.set(msg.peerId, { ws, endpoint: null })
-        const peers = [...known].filter(id => id !== msg.peerId)
+        const peers = [...known]
+          .filter(([id]) => id !== msg.peerId)
+          .sort((a, b) => (b[1].lastSeen || 0) - (a[1].lastSeen || 0))
+          .slice(0, maxPeers)
+          .map(([peerId, { publicKey }]) => ({ peerId, publicKey }))
         send(ws, { type: 'joined', peers })
-        broadcast({ type: 'peer_connected', peerId: msg.peerId }, msg.peerId)
+        broadcast({ type: 'peer_connected', peerId: msg.peerId, publicKey: msg.publicKey }, msg.peerId)
       }
 
       if (msg.type === 'register') {
@@ -66,21 +91,19 @@ export async function createSignalingServer({ storage = fileStorage, wss } = {})
 
       if (msg.type === 'request_connect') {
         const target = online.get(msg.targetId)
-        if (target && target.endpoint) {
-          send(ws, { type: 'peer_endpoint', endpoint: target.endpoint })
+        const knownEntry = known.get(msg.targetId)
+        if (target && target.endpoint && knownEntry) {
+          send(ws, { type: 'peer_endpoint', peerId: msg.targetId, endpoint: target.endpoint, publicKey: knownEntry.publicKey })
         } else {
-          send(ws, { type: 'error', reason: 'peer not online' })
+          send(ws, { type: 'error', reason: 'peer_not_found' })
         }
       }
 
-      if (msg.type === 'identify') {
-        relayMap.set(msg.peerId, ws)
-      }
-
-      if (msg.type === 'relay') {
-        const targetWs = relayMap.get(msg.targetPeerId)
-        if (targetWs && targetWs.readyState === targetWs.OPEN) {
-          send(targetWs, { type: 'data', payload: msg.payload })
+      if (msg.type === 'send') {
+        if (!peerIdForJoin) return
+        const target = online.get(msg.targetPeerId)
+        if (target) {
+          send(target.ws, { type: 'message', fromPeerId: peerIdForJoin, payload: msg.payload })
         }
       }
     })
@@ -88,15 +111,34 @@ export async function createSignalingServer({ storage = fileStorage, wss } = {})
     ws.on('close', () => {
       if (peerIdForJoin) {
         online.delete(peerIdForJoin)
-        relayMap.delete(peerIdForJoin)
         broadcast({ type: 'peer_disconnected', peerId: peerIdForJoin })
       }
     })
   })
 
+  function cleanup() {
+    const now = Date.now()
+    let changed = false
+    for (const [peerId, entry] of known) {
+      if (entry.lastSeen && (now - entry.lastSeen) > cleanupTTL) {
+        known.delete(peerId)
+        changed = true
+      }
+    }
+    if (changed) storage.save(known)
+  }
+
+  let cleanupTimer = null
+  if (cleanupTTL && cleanupInterval) {
+    cleanupTimer = setInterval(cleanup, cleanupInterval)
+    if (cleanupTimer.unref) cleanupTimer.unref()
+  }
+
   return {
     getOnline: () => online,
-    getKnown: () => known
+    getKnown: () => known,
+    cleanup,
+    stopCleanup: () => { if (cleanupTimer) clearInterval(cleanupTimer) }
   }
 }
 
